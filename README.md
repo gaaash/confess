@@ -66,7 +66,33 @@ Then run:
 uv run python src/main.py
 ```
 
-With `auto_join` enabled the tool joins the game, activates it and selects `target_country`. Leave it `false` to only get notified of matches.
+With `auto_join` enabled the tool joins the game, activates it and selects `target_country`. Leave it `false` to only get notified of matches. `target_country` can be a single name (`"United States"`), an ordered list tried one by one (`"South Korea, United States, Germany"`), or a list ending with `*` to fall back to a random available country (`"South Korea, United States, *"`). `"*"` alone picks a random available country.
+
+The optional `proxy` field works with HTTP and SOCKS proxies and accepts `localhost` as well as IP addresses:
+
+```json
+"proxy": "socks5://localhost:1819"
+```
+
+Examples: `"http://localhost:10809"`, `"socks5://localhost:1819"`, `"socks5h://localhost:1819"`. PySocks is included in the project dependencies (`requests[socks]`). If you install dependencies manually with pip, run `pip install "requests[socks]"`.
+
+### Multiple accounts
+
+A single process can handle multiple config files. The **first** config is the main one and is the only one that searches for games. Additional configs join the same game as the main account and each selects its own `target_country`.
+
+Run with explicit config files (main first):
+
+```bash
+uv run python src/main.py config.json config-sami.json
+```
+
+Or run with no arguments to use `config.json` as the main config and auto-discover any extra `config*.json` files next to it:
+
+```bash
+uv run python src/main.py
+```
+
+Each joiner config needs its own `authUserID`, `authHash`, `authTimestamp`, `gameAuth`, `gameAuthTimestamp`, `target_country`, and `join_password` (if needed). Search settings are only used from the main config. `auto_join` in the main config controls joining for all accounts. If the main account cannot join, no joiner is attempted and the search continues. If the main account joins, every joiner is attempted for that same game ID and a summary is printed. Each config's `proxy` is applied independently, and all account IP checks are printed together at startup followed by a single confirmation prompt.
 
 ## Documentation
 

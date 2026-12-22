@@ -4,10 +4,12 @@ version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
 authors = [
-    { name = "Nikan", email = "nykangash@gmail.com" }
+    { name = "gaaash", email = "" }
 ]
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "requests[socks]>=2.31.0",
+]
 
 [project.scripts]
 confess-main = "confess_main:main"
