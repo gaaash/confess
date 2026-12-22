@@ -32,12 +32,16 @@ Create a `config.json` in the project root (it's gitignored) with your search cr
   "base_url": "https://www.conflictnations.com/index.php",
   "request_timeout": 30,
   "search_interval": 1,
+  "status_log_interval": 30,
+  "proxy": "",
+  "ip_check": true,
+  "ip_check_confirm": true,
   "auto_join": false,
   "target_country": "United States",
   "join_password": "",
   "headers": {
     "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-    "user-agent": "Mozilla/5.0 ...",
+    "user-agent": "Mozilla/5.0...",
     "x-requested-with": "XMLHttpRequest"
   },
   "search_criteria": {
@@ -56,6 +60,7 @@ Create a `config.json` in the project root (it's gitignored) with your search cr
   },
   "pages": ["1", "2", "3", "4"]
 }
+
 ```
 
 The auth values come from the query string of the game client page in your browser (`uid`, `uberAuthTstamp`, `uberAuthHash`, `auth`, `authTstamp`). They expire, so refresh them if you start getting authentication errors.
