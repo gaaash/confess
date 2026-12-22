@@ -1,0 +1,32 @@
+{
+  "base_url": "https://www.conflictnations.com/index.php",
+  "request_timeout": 30,
+  "search_interval": 1,
+  "status_log_interval": 30,
+  "proxy": "",
+  "ip_check": true,
+  "ip_check_confirm": true,
+  "auto_join": false,
+  "target_country": "United States",
+  "join_password": "",
+  "headers": {
+    "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
+    "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    "x-requested-with": "XMLHttpRequest"
+  },
+  "search_criteria": {
+    "target_title": "WORLD WAR 3 (4X SPEED)",
+    "min_open_slots": 64,
+    "numEntriesPerPage": "100",
+    "lang": "en",
+    "isFilterSearch": "true",
+    "search": "WORLD WAR 3 (4X SPEED)",
+    "global": "1",
+    "authTimestamp": "YOUR_UBER_AUTH_TSTAMP",
+    "authUserID": "YOUR_USER_ID",
+    "authHash": "YOUR_UBER_AUTH_HASH",
+    "gameAuth": "YOUR_CLIENT_AUTH",
+    "gameAuthTimestamp": "YOUR_CLIENT_AUTH_TSTAMP"
+  },
+  "pages": ["1", "2", "3", "4"]
+}
