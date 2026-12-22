@@ -94,10 +94,6 @@ uv run python src/main.py
 
 Each joiner config needs its own `authUserID`, `authHash`, `authTimestamp`, `gameAuth`, `gameAuthTimestamp`, `target_country`, and `join_password` (if needed). Search settings are only used from the main config. `auto_join` in the main config controls joining for all accounts. If the main account cannot join, no joiner is attempted and the search continues. If the main account joins, every joiner is attempted for that same game ID and a summary is printed. Each config's `proxy` is applied independently, and all account IP checks are printed together at startup followed by a single confirmation prompt.
 
-## Documentation
-
-Full details on the API flow, game-server messages, country selection and error codes are in [doc.md](doc.md).
-
 ## Disclaimer
 
 This is an unofficial tool for educational use. Use it at your own risk and respect Conflict of Nations' terms of service. Never commit your `config.json` or auth tokens.
