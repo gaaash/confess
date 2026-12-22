@@ -1,15 +1,15 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
+# Track only the files below. Everything else is ignored.
+*
 
-# Virtual environments
-.venv
+# Root project files
+!/.gitignore
+!/.python-version
+!/README.md
+!/pyproject.toml
+!/uv.lock
+!/requirements.txt
+!/sample-config.json
 
-src/confess_main/
-config.json.bak
-src/test.py
-doc.md
+# Source: only src/main.py (src/config.json and everything else in src stay ignored)
+!/src/
+!/src/main.py
