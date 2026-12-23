@@ -1,10 +1,8 @@
 """
 Conflict of Nations Game Finder
 
-A professional tool for automatically finding available games in Conflict of Nations
-that match specific criteria. When auto-join is enabled, it also joins the found game
-and selects the configured country. One main config searches for games; additional
-configs join the same game with their own target countries.
+Concurrent network I/O, game-server host reuse, adaptive search polling,
+optional activation fast-path, and O(N + M) country lookup.
 
 Author: gash
 Version: 0.2.0
@@ -12,15 +10,20 @@ Version: 0.2.0
 
 import argparse
 import base64
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import glob
 import hashlib
 import json
 import logging
 import os
 import random
+import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import quote
 from typing import Optional, Tuple
 
@@ -46,6 +49,7 @@ class JoinResult:
     player_id: int | None = None
     country: str | None = None
     message: str = ""
+    host: str | None = None
 
 
 class AccountLoggerAdapter(logging.LoggerAdapter):
@@ -58,18 +62,271 @@ class AccountLoggerAdapter(logging.LoggerAdapter):
         return msg, kwargs
 
 
-def _configure_logging() -> None:
-    """Configure shared logging once for all account instances."""
-    if logging.getLogger().handlers:
+class _DashboardLogHandler(logging.Handler):
+    """Forward log records into the one-page terminal dashboard."""
+
+    def __init__(self, dashboard: "_Dashboard"):
+        super().__init__(level=logging.INFO)
+        self.dashboard = dashboard
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            message = record.getMessage()
+        except Exception:
+            message = str(record.msg)
+        self.dashboard.add_event(record.levelname, message, render=True)
+
+
+class _Dashboard:
+    """Single-page live terminal dashboard (stdlib ANSI, no scrolling)."""
+
+    _RESET = "\033[0m"
+    _BOLD = "\033[1m"
+    _DIM = "\033[2m"
+    _CYAN = "\033[36m"
+    _GREEN = "\033[32m"
+    _YELLOW = "\033[33m"
+    _RED = "\033[31m"
+
+    def __init__(self, max_events: int = 6):
+        self.stream = sys.stdout
+        term = os.environ.get("TERM", "")
+        self.enabled = self.stream.isatty() and term.lower() != "dumb"
+        self.max_events = max_events
+        self._lock = threading.Lock()
+        self._screen_initialized = False
+
+        self.phase = "Starting"
+        self.footer = ""
+        self.target_title = ""
+        self.min_open_slots = 0
+        self.page_count = 0
+        self.search_interval = 0.0
+        self.attempts = 0
+        self.elapsed = 0.0
+        self.found_game: GameInfo | None = None
+        self.accounts: dict[str, dict] = {}
+        self.events: deque[tuple[str, str, str]] = deque(maxlen=max_events)
+
+    def _color(self, text: str, *codes: str) -> str:
+        if not self.enabled or not codes:
+            return text
+        return "".join(codes) + text + self._RESET
+
+    @staticmethod
+    def _clip(text: str, width: int) -> str:
+        if width <= 0:
+            return ""
+        if len(text) <= width:
+            return text
+        if width <= 1:
+            return text[:width]
+        return text[: width - 1] + "…"
+
+    def _format_target(self, target) -> str:
+        if isinstance(target, (list, tuple)):
+            return ", ".join(str(x) for x in target)
+        return str(target)
+
+    def set_search_info(
+        self,
+        target_title: str,
+        min_open_slots: int,
+        page_count: int,
+        search_interval: float,
+    ) -> None:
+        with self._lock:
+            self.target_title = target_title
+            self.min_open_slots = min_open_slots
+            self.page_count = page_count
+            self.search_interval = search_interval
+        self.render()
+
+    def register_account(self, label: str, role: str, target) -> None:
+        with self._lock:
+            self.accounts[label] = {
+                "label": label,
+                "role": role,
+                "ip": "-",
+                "geo": "-",
+                "target": self._format_target(target),
+                "status": "Pending",
+                "detail": "",
+            }
+        self.render()
+
+    def update_account(self, label: str, do_render: bool = True, **fields) -> None:
+        with self._lock:
+            if label not in self.accounts:
+                self.accounts[label] = {
+                    "label": label,
+                    "role": "Account",
+                    "ip": "-",
+                    "geo": "-",
+                    "target": "-",
+                    "status": "Pending",
+                    "detail": "",
+                }
+            self.accounts[label].update(fields)
+        if do_render:
+            self.render()
+
+    def set_phase(self, phase: str, footer: str = "") -> None:
+        with self._lock:
+            self.phase = phase
+            self.footer = footer
+        self.render()
+
+    def set_search_progress(self, attempts: int, elapsed: float) -> None:
+        with self._lock:
+            self.attempts = attempts
+            self.elapsed = elapsed
+        self.render()
+
+    def set_found_game(self, game: GameInfo) -> None:
+        with self._lock:
+            self.found_game = game
+        self.render()
+
+    def add_event(self, level: str, message: str, render: bool = False) -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        clean = " ".join(str(message).splitlines())
+        with self._lock:
+            self.events.append((ts, level.upper(), clean))
+        if render and self.enabled:
+            self.render()
+
+    def _status_color(self, status: str) -> tuple[str, ...]:
+        lowered = status.casefold()
+        if any(k in lowered for k in ("joined", "ready", "ok", "selected")):
+            return (self._GREEN,)
+        if any(k in lowered for k in ("fail", "error", "manual")):
+            return (self._RED,)
+        if any(k in lowered for k in ("checking", "joining", "selecting", "search", "wait")):
+            return (self._YELLOW,)
+        return ()
+
+    def render(self) -> None:
+        if not self.enabled:
+            return
+
+        size = shutil.get_terminal_size((100, 24))
+        width = max(40, size.columns)
+        max_rows = max(12, size.lines - 1)
+        rule = self._color("─" * min(width, 100), self._DIM)
+
+        with self._lock:
+            lines: list[str] = []
+
+            title = "Conflict of Nations Game Finder"
+            phase_text = f"Status: {self.phase}"
+            gap = max(2, min(width, 100) - len(title) - len(phase_text))
+            header = self._color(title, self._BOLD, self._CYAN) + (" " * gap) + self._color(phase_text, *self._status_color(self.phase))
+            lines.append(header)
+            lines.append(rule)
+
+            if self.target_title:
+                meta = (
+                    f"Target: {self.target_title}  |  Min Slots: {self.min_open_slots}  |  "
+                    f"Pages: {self.page_count}  |  Interval: {self.search_interval:g}s"
+                )
+                lines.append(self._clip(meta, width))
+            if self.attempts or self.elapsed:
+                stats = f"Attempts: {self.attempts}  |  Elapsed: {self.elapsed:.0f}s"
+                lines.append(self._clip(stats, width))
+
+            if self.found_game is not None:
+                lines.append("")
+                g = self.found_game
+                lines.append(self._color("Match Found", self._BOLD, self._GREEN))
+                lines.append(
+                    self._clip(
+                        f"  Game ID: {g.game_id}  |  Title: {g.title}  |  Open Slots: {g.open_slots}",
+                        width,
+                    )
+                )
+
+            if self.accounts:
+                lines.append("")
+                lines.append(self._color("Accounts", self._BOLD))
+                lines.append(
+                    self._color(
+                        self._clip(
+                            f"  {'Config':<20} {'Role':<6} {'IP':<15} {'Geo':<12} {'Target':<18} Status",
+                            width,
+                        ),
+                        self._DIM,
+                    )
+                )
+                for acc in self.accounts.values():
+                    status_raw = acc["status"]
+                    if acc["detail"]:
+                        status_raw = f"{status_raw} - {acc['detail']}"
+                    row_prefix = (
+                        f"  {self._clip(acc['label'], 20):<20} "
+                        f"{self._clip(acc['role'], 6):<6} "
+                        f"{self._clip(acc['ip'], 15):<15} "
+                        f"{self._clip(acc['geo'], 12):<12} "
+                        f"{self._clip(acc['target'], 18):<18} "
+                    )
+                    avail = max(8, width - len(row_prefix))
+                    status_clipped = self._clip(status_raw, avail)
+                    lines.append(row_prefix + self._color(status_clipped, *self._status_color(acc["status"])))
+
+            # Keep events strictly within the remaining rows of a single page.
+            reserved_bottom = 2 if self.footer else 0
+            remaining_rows = max(0, max_rows - len(lines) - reserved_bottom - 2)
+            visible_events = list(self.events)[-min(len(self.events), remaining_rows):] if remaining_rows > 0 else []
+
+            if visible_events:
+                lines.append("")
+                lines.append(self._color("Recent Log  (full log: game_finder.log)", self._BOLD))
+                for ts, level, msg in visible_events:
+                    lvl_color = ()
+                    if level == "ERROR" or level == "CRITICAL":
+                        lvl_color = (self._RED,)
+                    elif level == "WARNING":
+                        lvl_color = (self._YELLOW,)
+                    elif level == "INFO":
+                        lvl_color = (self._CYAN,)
+                    prefix = f"  {ts} {level:<5} "
+                    body = self._clip(msg, max(10, width - len(prefix)))
+                    lines.append(
+                        self._color(f"  {ts} ", self._DIM)
+                        + self._color(f"{level:<5}", *lvl_color)
+                        + " "
+                        + body
+                    )
+
+            if self.footer:
+                lines.append("")
+                lines.append(self._color(self._clip(self.footer, width), self._DIM))
+
+            prefix_ctrl = "\033[H" if self._screen_initialized else "\033[2J\033[H"
+            self._screen_initialized = True
+            frame = prefix_ctrl + "\n".join(line + "\033[K" for line in lines) + "\n\033[J"
+            self.stream.write(frame)
+            self.stream.flush()
+
+
+def _configure_logging(dashboard: "_Dashboard | None" = None) -> None:
+    """Configure shared logging once: always log to file; use dashboard on TTY."""
+    root = logging.getLogger()
+    if root.handlers:
         return
-    logging.basicConfig(
-        level=logging.INFO,
-        format='%(asctime)s - %(levelname)s - %(message)s',
-        handlers=[
-            logging.FileHandler('game_finder.log'),
-            logging.StreamHandler()
-        ]
-    )
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+
+    file_handler = logging.FileHandler('game_finder.log')
+    file_handler.setFormatter(formatter)
+    root.addHandler(file_handler)
+
+    if dashboard is not None and dashboard.enabled:
+        root.addHandler(_DashboardLogHandler(dashboard))
+    else:
+        stream_handler = logging.StreamHandler()
+        stream_handler.setFormatter(formatter)
+        root.addHandler(stream_handler)
 
 
 class _SearchStatusLine:
@@ -143,17 +400,24 @@ class ConflictNationsGameFinder:
         -12: "Game creation is still in progress.",
     }
 
-    def __init__(self, config_path: str = "config.json", joiner: bool = False):
+    def __init__(
+        self,
+        config_path: str = "config.json",
+        joiner: bool = False,
+        dashboard: "_Dashboard | None" = None,
+    ):
         """
         Initialize the game finder with configuration.
 
         Args:
             config_path: Path to the configuration file
             joiner: True for secondary accounts that only join matches found by the main account
+            dashboard: Optional live one-page terminal dashboard
         """
         self.config_path = os.path.abspath(config_path)
         self.label = os.path.basename(config_path)
         self.joiner = joiner
+        self.dashboard = dashboard
         self.config = self._load_config(config_path)
         criteria = self.config["search_criteria"]
         if not criteria.get("authHash"):
@@ -178,17 +442,52 @@ class ConflictNationsGameFinder:
 
         self.session = requests.Session()
         self.session.headers.update(self.config["headers"])
+        self._thread_local = threading.local()
+        self._worker_sessions: list[requests.Session] = []
+        self._worker_sessions_lock = threading.Lock()
         self._request_counter = 0
+        self._request_counter_lock = threading.Lock()
+        self._search_executor: ThreadPoolExecutor | None = None
 
         # Set up logging once; each instance tags its lines with its config file name.
-        _configure_logging()
+        _configure_logging(dashboard=self.dashboard)
         self.logger = AccountLoggerAdapter(
             logging.getLogger("game_finder"), {"label": self.label}
         )
+        if self.dashboard is not None:
+            self.dashboard.register_account(
+                self.label,
+                "Join" if self.joiner else "Main",
+                self.config.get("target_country", "United States"),
+            )
         self.logger.info(
             f"Loaded config {self.config_path} (user ID {criteria.get('authUserID')})"
         )
         self._configure_proxy()
+
+    def _get_thread_session(self) -> requests.Session:
+        """Return a thread-local requests.Session sharing headers and proxies."""
+        session = getattr(self._thread_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update(self.session.headers)
+            if self.session.proxies:
+                session.proxies.update(self.session.proxies)
+            self._thread_local.session = session
+            with self._worker_sessions_lock:
+                self._worker_sessions.append(session)
+        return session
+
+    def close(self) -> None:
+        """Shut down background search executor and close HTTP sessions."""
+        if self._search_executor is not None:
+            self._search_executor.shutdown(wait=True, cancel_futures=True)
+            self._search_executor = None
+        with self._worker_sessions_lock:
+            for session in self._worker_sessions:
+                session.close()
+            self._worker_sessions.clear()
+        self.session.close()
 
     @staticmethod
     def _normalize_proxy_url(proxy: str) -> str:
@@ -278,9 +577,10 @@ class ConflictNationsGameFinder:
         return bool(self.config.get("auto_join", False))
 
     def _next_request_id(self) -> int:
-        """Return the next game-server request ID."""
-        self._request_counter += 1
-        return self._request_counter
+        """Return the next game-server request ID (thread-safe)."""
+        with self._request_counter_lock:
+            self._request_counter += 1
+            return self._request_counter
 
     def _load_config(self, config_path: str) -> dict:
         """Load configuration from JSON file."""
@@ -374,12 +674,18 @@ class ConflictNationsGameFinder:
         """
         return self._build_api_request("getGames", self._build_request_fields(page_number))
 
-    def _make_api_call(self, action: str, fields: dict[str, str]) -> dict | None:
+    def _make_api_call(
+        self,
+        action: str,
+        fields: dict[str, str],
+        session: requests.Session | None = None
+    ) -> dict | None:
         """Make a signed Web API request for any action."""
         query_params, form_data, url = self._build_api_request(action, fields)
+        http = session or self.session
 
         try:
-            response = self.session.post(
+            response = http.post(
                 url,
                 data=form_data,
                 params=query_params,
@@ -411,17 +717,26 @@ class ConflictNationsGameFinder:
             self.logger.error(f"Failed to decode JSON response for '{action}': {e}")
             return None
 
-    def _make_api_request(self, page_number: int) -> dict | None:
+    def _make_api_request(
+        self,
+        page_number: int,
+        session: requests.Session | None = None
+    ) -> dict | None:
         """
         Make an API request to get games data.
 
         Args:
             page_number: Page number (1-based)
+            session: Optional requests.Session for thread-safe concurrent searches
 
         Returns:
             JSON response data or None if request failed
         """
-        return self._make_api_call("getGames", self._build_request_fields(page_number))
+        return self._make_api_call(
+            "getGames",
+            self._build_request_fields(page_number),
+            session=session,
+        )
 
     @staticmethod
     def _is_not_found_message(message) -> bool:
@@ -496,12 +811,17 @@ class ConflictNationsGameFinder:
         return (game.title == target_title and
                 game.open_slots >= min_open_slots)
 
-    def search_games_on_page(self, page_index: int) -> GameInfo | None:
+    def search_games_on_page(
+        self,
+        page_index: int,
+        session: requests.Session | None = None
+    ) -> GameInfo | None:
         """
         Search for games on a specific page.
 
         Args:
             page_index: Index of the page to search (0-based)
+            session: Optional requests.Session for thread-safe concurrent searches
 
         Returns:
             GameInfo object if suitable game found, None otherwise
@@ -514,7 +834,7 @@ class ConflictNationsGameFinder:
 
         self.logger.debug(f"Searching page {page_number}...")
 
-        response_data = self._make_api_request(page_number)
+        response_data = self._make_api_request(page_number, session=session)
         if not response_data:
             return None
 
@@ -528,19 +848,48 @@ class ConflictNationsGameFinder:
         self.logger.debug(f"No suitable games found on page {page_number}")
         return None
 
+    def _search_page_worker(self, page_index: int) -> GameInfo | None:
+        """Worker that searches a single page using a thread-local HTTP session."""
+        return self.search_games_on_page(
+            page_index, session=self._get_thread_session()
+        )
+
     def find_game(self) -> GameInfo | None:
         """
-        Search for a suitable game across all configured pages.
+        Search for a suitable game across all configured pages concurrently.
 
         Returns:
             GameInfo object if suitable game found, None otherwise
         """
         self.logger.debug("Starting game search...")
+        page_count = self._get_page_count()
 
-        for page_index in range(self._get_page_count()):
-            game = self.search_games_on_page(page_index)
-            if game:
-                return game
+        if page_count <= 0:
+            self.logger.debug("No pages configured for search")
+            return None
+
+        if page_count == 1:
+            return self.search_games_on_page(0)
+
+        if self._search_executor is None:
+            self._search_executor = ThreadPoolExecutor(max_workers=page_count)
+
+        futures = [
+            self._search_executor.submit(self._search_page_worker, page_index)
+            for page_index in range(page_count)
+        ]
+
+        found_game: GameInfo | None = None
+        for future in as_completed(futures):
+            game = future.result()
+            if game and found_game is None:
+                found_game = game
+                for pending in futures:
+                    pending.cancel()
+                break
+
+        if found_game:
+            return found_game
 
         self.logger.debug("No suitable games found across all pages")
         return None
@@ -673,8 +1022,11 @@ class ConflictNationsGameFinder:
         game_id: str,
         fields: dict,
         max_redirects: int = 3
-    ) -> dict | None:
-        """POST a signed action message to a game server, following redirects."""
+    ) -> tuple[dict | None, str]:
+        """POST a signed action message to a game server, following redirects.
+
+        Returns (response_data, final_host).
+        """
         current_host = host
         for attempt in range(max_redirects + 1):
             url = self._game_server_url(current_host)
@@ -682,29 +1034,28 @@ class ConflictNationsGameFinder:
             try:
                 response = self.session.post(
                     url,
-                    data=json.dumps(message),
-                    headers={"Content-Type": "application/json"},
+                    json=message,
                     timeout=self.config["request_timeout"]
                 )
                 response.raise_for_status()
                 data = response.json()
             except requests.exceptions.RequestException as e:
                 self.logger.error(f"Game server request to {url} failed: {e}")
-                return None
+                return None, current_host
             except json.JSONDecodeError as e:
                 self.logger.error(f"Failed to decode game server response from {url}: {e}")
-                return None
+                return None, current_host
 
             new_host = self._get_switch_server_host(data)
             if new_host:
                 if attempt >= max_redirects:
                     self.logger.error("Too many game server redirects.")
-                    return None
+                    return None, current_host
                 self.logger.info(f"Game server redirected to {new_host}; retrying...")
                 current_host = new_host
                 continue
-            return data
-        return None
+            return data, current_host
+        return None, current_host
 
     def _activation_fields(
         self,
@@ -725,8 +1076,11 @@ class ConflictNationsGameFinder:
             "isMobileClient": False,
         }
 
-    def _request_initial_state(self, host: str, game_id: str) -> dict | None:
-        """Request the initial game state from the game server."""
+    def _request_initial_state(self, host: str, game_id: str) -> tuple[dict | None, str]:
+        """Request the initial game state from the game server.
+
+        Returns (game_state, final_host).
+        """
         lang = str(self.config["search_criteria"].get("lang", "en"))
         fields = {
             "@c": "ultshared.action.UltUpdateGameStateAction",
@@ -735,14 +1089,14 @@ class ConflictNationsGameFinder:
             "stateIDs": None,
             "tstamps": None,
         }
-        data = self._game_server_request(host, game_id, fields)
+        data, final_host = self._game_server_request(host, game_id, fields)
         if not data:
-            return None
+            return None, final_host
         result = data.get("result")
         if isinstance(result, dict) and isinstance(result.get("states"), dict):
-            return result
+            return result, final_host
         self.logger.error(f"Failed to load game state: {self._describe_server_result(result)}")
-        return None
+        return None, final_host
 
     @staticmethod
     def _is_integer_result(result) -> bool:
@@ -778,13 +1132,13 @@ class ConflictNationsGameFinder:
     def _find_target_country(
         self,
         game_state: dict,
-        country_name
+        country_name,
+        parsed_choices: list[str] | None = None
     ) -> tuple[dict | None, dict | None, str, bool]:
         """Find an available player profile using the ordered country choices.
 
-        Choices can be a string/list with comma-separated names. Each name is
-        tried in order until one is available. A '*' entry picks a random
-        selectable country. Returns (profile, game_info, error, used_random).
+        Indexes players by normalized name in a single pass so lookups are
+        O(players + choices). Returns (profile, game_info, error, used_random).
         """
         states = game_state.get("states", {})
         player_state = None
@@ -813,34 +1167,41 @@ class ConflictNationsGameFinder:
                 return False
             return True
 
-        choices = self._parse_target_countries(country_name)
+        choices = (
+            parsed_choices
+            if parsed_choices is not None
+            else self._parse_target_countries(country_name)
+        )
         if not choices:
             return None, game_info, "no target countries are configured.", False
+
+        # Single pass over all players to build normalized name index and wildcard pool.
+        need_wildcard = "*" in choices
+        profiles_by_name: dict[str, list[dict]] = {}
+        selectable_all: list[dict] = []
+        for profile in players.values():
+            if not isinstance(profile, dict):
+                continue
+            if need_wildcard and is_selectable(profile):
+                selectable_all.append(profile)
+            for key in ("nationName", "defaultNationName"):
+                raw_name = profile.get(key)
+                if isinstance(raw_name, str):
+                    normalized = raw_name.strip().casefold()
+                    if normalized:
+                        bucket = profiles_by_name.setdefault(normalized, [])
+                        if not bucket or bucket[-1] is not profile:
+                            bucket.append(profile)
 
         failures = []
         for choice in choices:
             if choice == "*":
-                selectable = [
-                    profile for profile in players.values()
-                    if is_selectable(profile)
-                ]
-                if selectable:
-                    return random.choice(selectable), game_info, "", True
+                if selectable_all:
+                    return random.choice(selectable_all), game_info, "", True
                 failures.append("'*' (no available country)")
                 continue
 
-            target = choice.casefold()
-            matches = []
-            for profile in players.values():
-                if not isinstance(profile, dict):
-                    continue
-                names = (profile.get("nationName"), profile.get("defaultNationName"))
-                if any(
-                    isinstance(name, str) and name.strip().casefold() == target
-                    for name in names
-                ):
-                    matches.append(profile)
-
+            matches = profiles_by_name.get(choice.casefold())
             if not matches:
                 failures.append(f"'{choice}' (not found)")
                 continue
@@ -867,15 +1228,24 @@ class ConflictNationsGameFinder:
             return int(team_id) if team_id is not None else -1
         return -1  # DYNAMIC or NONE teams
 
-    def join_and_select_country(self, game_id: str) -> JoinResult:
+    def join_and_select_country(
+        self,
+        game_id: str,
+        known_host: str | None = None
+    ) -> JoinResult:
         """
         Join a game, activate it on its game server, and select the configured country.
+
+        When known_host is provided (e.g. from the main account), skips the
+        redundant getGameServer Web API call.
+        When skip_initial_activation is true in config, skips the initial
+        selectedPlayerID=-1 probe and fetches game state immediately.
         """
-        criteria = self.config["search_criteria"]
         target_country_value = self.config.get("target_country", "United States")
         target_countries = self._parse_target_countries(target_country_value)
         has_wildcard = "*" in target_countries
         password = str(self.config.get("join_password", "") or "")
+        skip_initial_activation = bool(self.config.get("skip_initial_activation", False))
 
         self.logger.info(f"Joining game {game_id}...")
         joined, message = self._join_game_via_api(game_id, password)
@@ -883,57 +1253,73 @@ class ConflictNationsGameFinder:
             self.logger.error(f"Could not join game {game_id}: {message}")
             return JoinResult(False, False, message=message)
 
-        self.logger.info(f"Joined game {game_id}. Resolving game server...")
-        host = self._get_game_server(game_id)
-        if not host:
-            return JoinResult(
-                False,
-                True,
-                message=f"Joined game {game_id}, but could not find its game server."
+        if known_host:
+            host = known_host
+            self.logger.info(f"Joined game {game_id}. Reusing game server {host}...")
+        else:
+            self.logger.info(f"Joined game {game_id}. Resolving game server...")
+            host = self._get_game_server(game_id)
+            if not host:
+                return JoinResult(
+                    False,
+                    True,
+                    message=f"Joined game {game_id}, but could not find its game server."
+                )
+
+        if not skip_initial_activation:
+            self.logger.info(f"Activating game {game_id} on {host}...")
+            response, host = self._game_server_request(
+                host, game_id, self._activation_fields()
+            )
+            if response is None:
+                return JoinResult(
+                    False,
+                    True,
+                    message=f"Joined game {game_id}, but activation request failed.",
+                    host=host,
+                )
+
+            result = response.get("result")
+            if not self._is_integer_result(result):
+                detail = self._describe_server_result(result)
+                return JoinResult(
+                    False,
+                    True,
+                    message=f"Activation failed for game {game_id}: {detail}",
+                    host=host,
+                )
+
+            if result >= 0:
+                self.logger.info(f"Game {game_id} activated (player ID {result}).")
+                return JoinResult(
+                    True,
+                    True,
+                    player_id=result,
+                    message=f"Joined game {game_id} as player ID {result}.",
+                    host=host,
+                )
+
+            if result != -6:
+                detail = self.ACTIVATION_RESULT_MESSAGES.get(result, "Unknown error")
+                self.logger.error(
+                    f"Activation rejected for game {game_id}: {detail} (code {result})"
+                )
+                return JoinResult(
+                    False,
+                    True,
+                    message=f"Activation rejected for game {game_id} (code {result}): {detail}",
+                    host=host,
+                )
+
+            self.logger.info(
+                f"Country selection required for game {game_id}; loading game state..."
+            )
+        else:
+            self.logger.info(
+                f"Skipping initial activation probe for game {game_id}; loading game state..."
             )
 
-        self.logger.info(f"Activating game {game_id} on {host}...")
-        response = self._game_server_request(host, game_id, self._activation_fields())
-        if response is None:
-            return JoinResult(
-                False,
-                True,
-                message=f"Joined game {game_id}, but activation request failed."
-            )
-
-        result = response.get("result")
-        if not self._is_integer_result(result):
-            detail = self._describe_server_result(result)
-            return JoinResult(
-                False,
-                True,
-                message=f"Activation failed for game {game_id}: {detail}"
-            )
-
-        if result >= 0:
-            self.logger.info(f"Game {game_id} activated (player ID {result}).")
-            return JoinResult(
-                True,
-                True,
-                player_id=result,
-                message=f"Joined game {game_id} as player ID {result}."
-            )
-
-        if result != -6:
-            detail = self.ACTIVATION_RESULT_MESSAGES.get(result, "Unknown error")
-            self.logger.error(
-                f"Activation rejected for game {game_id}: {detail} (code {result})"
-            )
-            return JoinResult(
-                False,
-                True,
-                message=f"Activation rejected for game {game_id} (code {result}): {detail}"
-            )
-
-        self.logger.info(
-            f"Country selection required for game {game_id}; loading game state..."
-        )
-        game_state = self._request_initial_state(host, game_id)
+        game_state, host = self._request_initial_state(host, game_id)
         if not game_state:
             if len(target_countries) > 1 or has_wildcard:
                 country_label = "one of the configured target countries"
@@ -947,17 +1333,19 @@ class ConflictNationsGameFinder:
                 message=(
                     f"Joined game {game_id}, but could not load game state to "
                     f"select {country_label}."
-                )
+                ),
+                host=host,
             )
 
         profile, game_info, error, used_random = self._find_target_country(
-            game_state, target_country_value
+            game_state, target_country_value, parsed_choices=target_countries
         )
         if profile is None:
             return JoinResult(
                 False,
                 True,
-                message=f"Joined game {game_id}, but {error}"
+                message=f"Joined game {game_id}, but {error}",
+                host=host,
             )
 
         selected_country = str(
@@ -977,7 +1365,7 @@ class ConflictNationsGameFinder:
             f"Selecting {selection_label} "
             f"(player ID {player_id}, team ID {selected_team_id})..."
         )
-        response = self._game_server_request(
+        response, host = self._game_server_request(
             host,
             game_id,
             self._activation_fields(
@@ -991,7 +1379,8 @@ class ConflictNationsGameFinder:
                 False,
                 True,
                 country=selected_country,
-                message=f"Country selection request failed for game {game_id}."
+                message=f"Country selection request failed for game {game_id}.",
+                host=host,
             )
 
         result = response.get("result")
@@ -1001,7 +1390,8 @@ class ConflictNationsGameFinder:
                 False,
                 True,
                 country=selected_country,
-                message=f"Country selection failed for game {game_id}: {detail}"
+                message=f"Country selection failed for game {game_id}: {detail}",
+                host=host,
             )
 
         if result >= 0:
@@ -1017,7 +1407,8 @@ class ConflictNationsGameFinder:
                 message=(
                     f"Joined game {game_id} and selected {selected_country} "
                     f"(player ID {result})."
-                )
+                ),
+                host=host,
             )
 
         detail = self.ACTIVATION_RESULT_MESSAGES.get(result, "Unknown error")
@@ -1031,14 +1422,23 @@ class ConflictNationsGameFinder:
             message=(
                 f"Country selection rejected for game {game_id} "
                 f"(code {result}): {detail}"
-            )
+            ),
+            host=host,
         )
+
+    def _fetch_text_endpoint(self, url: str, timeout: float) -> str:
+        """Fetch a plain-text endpoint using a thread-local session."""
+        session = self._get_thread_session()
+        response = session.get(url, timeout=timeout)
+        response.raise_for_status()
+        return response.text.strip() or "unknown"
 
     def _fetch_ip_info(self) -> Optional[Tuple[str, str]]:
         """Return (public IP, country) from ifconfig.co using the configured proxy."""
         timeout = self.config["request_timeout"]
+        session = self._get_thread_session()
         try:
-            response = self.session.get(
+            response = session.get(
                 "https://ifconfig.co/json", timeout=timeout
             )
             response.raise_for_status()
@@ -1051,22 +1451,46 @@ class ConflictNationsGameFinder:
         except (requests.exceptions.RequestException, ValueError) as e:
             self.logger.warning(f"ifconfig.co/json check failed: {e}")
 
-        # Fallback to the simple text endpoints.
+        # Fallback to the simple text endpoints concurrently.
         try:
-            country_response = self.session.get(
-                "https://ifconfig.co/country", timeout=timeout
-            )
-            country_response.raise_for_status()
-            ip_response = self.session.get(
-                "https://ifconfig.co/ip", timeout=timeout
-            )
-            ip_response.raise_for_status()
-            country = country_response.text.strip() or "unknown"
-            ip = ip_response.text.strip() or "unknown"
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                country_future = executor.submit(
+                    self._fetch_text_endpoint, "https://ifconfig.co/country", timeout
+                )
+                ip_future = executor.submit(
+                    self._fetch_text_endpoint, "https://ifconfig.co/ip", timeout
+                )
+                country = country_future.result()
+                ip = ip_future.result()
             return ip, country
         except requests.exceptions.RequestException as e:
             self.logger.error(f"IP check failed: {e}")
             return None
+
+    def _ui_active(self) -> bool:
+        return self.dashboard is not None and self.dashboard.enabled
+
+    def _set_account_status(self, status: str, detail: str = "", **extra) -> None:
+        if self.dashboard is not None:
+            self.dashboard.update_account(
+                self.label, status=status, detail=detail, **extra
+            )
+
+    def _print_ip_result(self, info: Optional[Tuple[str, str]]) -> bool:
+        """Print/update and log a fetched (ip, country) result."""
+        if info:
+            ip, country = info
+            self._set_account_status("Ready", ip=ip, geo=country)
+            if not self._ui_active():
+                print(f"[{self.label}] Public IP: {ip}  Country: {country}")
+            self.logger.info(f"Public IP check: {ip} ({country})")
+            return True
+
+        self._set_account_status("IP Error", detail="check failed")
+        if not self._ui_active():
+            print(f"[{self.label}] ⚠️ Could not verify the public IP/country.")
+        self.logger.error("Could not verify the public IP/country.")
+        return False
 
     def print_ip_info(self) -> bool:
         """Fetch and print this account's public IP/country.
@@ -1075,19 +1499,12 @@ class ConflictNationsGameFinder:
         public IP/country could not be verified.
         """
         if not self.config.get("ip_check", True):
-            print(f"[{self.label}] IP check disabled.")
+            self._set_account_status("Ready", ip="disabled", geo="-")
+            if not self._ui_active():
+                print(f"[{self.label}] IP check disabled.")
             return True
 
-        info = self._fetch_ip_info()
-        if info:
-            ip, country = info
-            print(f"[{self.label}] Public IP: {ip}  Country: {country}")
-            self.logger.info(f"Public IP check: {ip} ({country})")
-            return True
-
-        print(f"[{self.label}] ⚠️ Could not verify the public IP/country.")
-        self.logger.error("Could not verify the public IP/country.")
-        return False
+        return self._print_ip_result(self._fetch_ip_info())
 
     def check_ip_and_confirm(self) -> bool:
         """Print this account's public IP/country and ask whether to continue."""
@@ -1121,35 +1538,65 @@ class ConflictNationsGameFinder:
             "selection did not finish. Choose a country manually in the game."
         )
         self.logger.error(message)
-        print(f"[{self.label}] {message}")
+        if not self._ui_active():
+            print(f"[{self.label}] {message}")
 
     def _report_join_result(self, result: JoinResult) -> None:
-        """Log and print the outcome of an account's join attempt."""
+        """Log and display the outcome of an account's join attempt."""
         if result.success:
+            detail = f"player {result.player_id}"
+            if result.country:
+                detail = f"{result.country} (#{result.player_id})"
+            self._set_account_status("Joined", detail=detail)
             self.logger.info(result.message)
-            print(f"\n✅ [{self.label}] JOINED GAME! ✅")
-            print(result.message)
+            if not self._ui_active():
+                print(f"\n✅ [{self.label}] JOINED GAME! ✅")
+                print(result.message)
             return
 
+        if result.joined:
+            self._set_account_status("Manual", detail=result.country or result.message)
+        else:
+            self._set_account_status("Failed", detail=result.message)
         self.logger.error(f"Auto-join failed: {result.message}")
-        print(f"\n❌ [{self.label}] Auto-join failed: {result.message}")
+        if not self._ui_active():
+            print(f"\n❌ [{self.label}] Auto-join failed: {result.message}")
         if result.joined:
             self._print_manual_country_instruction()
+
+    def _sleep_remaining_interval(self, poll_started_at: float) -> None:
+        """Sleep only the remaining portion of search_interval after a poll."""
+        interval = float(self.config["search_interval"])
+        elapsed = time.monotonic() - poll_started_at
+        remaining = interval - elapsed
+        if remaining > 0:
+            time.sleep(remaining)
 
     def run_continuous_search(self, joiners: list["ConflictNationsGameFinder"] | None = None):
         """
         Run continuous search until a suitable game is found.
 
         Only this (main) instance searches. When auto-join is enabled, the main
-        account joins first, then every joiner config joins the same game and
-        selects its own target country.
+        account joins first (resolving the game-server host), then all joiner
+        configs join the same game concurrently while reusing that host.
         """
         joiners = joiners or []
         criteria = self.config["search_criteria"]
         status_log_interval = float(self.config.get("status_log_interval", 30))
-        status_line = _SearchStatusLine(self.logger, status_log_interval)
+        ui_active = self._ui_active()
+        status_line = None if ui_active else _SearchStatusLine(self.logger, status_log_interval)
         started_at = time.monotonic()
         attempts = 0
+
+        if self.dashboard is not None:
+            self.dashboard.set_search_info(
+                target_title=str(criteria["target_title"]),
+                min_open_slots=int(criteria["min_open_slots"]),
+                page_count=self._get_page_count(),
+                search_interval=float(self.config["search_interval"]),
+            )
+            self.dashboard.set_phase("Searching", footer="Press Ctrl+C to stop.")
+            self._set_account_status("Searching")
 
         self.logger.info(
             f"Searching for '{criteria['target_title']}' "
@@ -1163,15 +1610,23 @@ class ConflictNationsGameFinder:
 
         try:
             while True:
-                status_line.clear()
+                if status_line is not None:
+                    status_line.clear()
+                poll_started_at = time.monotonic()
                 attempts += 1
                 game = self.find_game()
                 if game:
+                    if self.dashboard is not None:
+                        self.dashboard.set_search_progress(
+                            attempts, time.monotonic() - started_at
+                        )
+                        self.dashboard.set_found_game(game)
                     self.logger.info(f"SUCCESS! Game found: {game}")
-                    print("\n🎉 GAME FOUND! 🎉")
-                    print(f"Game ID: {game.game_id}")
-                    print(f"Title: {game.title}")
-                    print(f"Open Slots: {game.open_slots}")
+                    if not ui_active:
+                        print("\n🎉 GAME FOUND! 🎉")
+                        print(f"Game ID: {game.game_id}")
+                        print(f"Title: {game.title}")
+                        print(f"Open Slots: {game.open_slots}")
 
                     if not self._auto_join_enabled():
                         if joiners:
@@ -1179,7 +1634,14 @@ class ConflictNationsGameFinder:
                                 "auto_join is disabled in the main config; "
                                 "joiner configs will not join."
                             )
+                        if self.dashboard is not None:
+                            self.dashboard.set_phase("Match Found")
+                            self._set_account_status("Found", detail=f"game {game.game_id}")
                         break
+
+                    if self.dashboard is not None:
+                        self.dashboard.set_phase("Joining")
+                        self._set_account_status("Joining")
 
                     join_result = self.join_and_select_country(game.game_id)
                     self._report_join_result(join_result)
@@ -1188,36 +1650,68 @@ class ConflictNationsGameFinder:
                             f"Could not join this game. Waiting {self.config['search_interval']} "
                             "seconds before retry..."
                         )
-                        time.sleep(self.config["search_interval"])
+                        if self.dashboard is not None:
+                            self.dashboard.set_phase("Searching", footer="Press Ctrl+C to stop.")
+                        self._sleep_remaining_interval(poll_started_at)
                         continue
 
                     total = 1
                     successful = 1 if join_result.success else 0
-                    for joiner in joiners:
-                        total += 1
-                        joiner_result = joiner.join_and_select_country(game.game_id)
-                        joiner._report_join_result(joiner_result)
-                        if joiner_result.success:
-                            successful += 1
-
                     if joiners:
+                        for joiner in joiners:
+                            joiner._set_account_status("Joining")
+                        with ThreadPoolExecutor(max_workers=len(joiners)) as executor:
+                            future_to_joiner = {
+                                executor.submit(
+                                    joiner.join_and_select_country,
+                                    game.game_id,
+                                    known_host=join_result.host,
+                                ): joiner
+                                for joiner in joiners
+                            }
+                            results_by_joiner: dict[int, JoinResult] = {}
+                            for future in as_completed(future_to_joiner):
+                                joiner = future_to_joiner[future]
+                                results_by_joiner[id(joiner)] = future.result()
+
+                        for joiner in joiners:
+                            total += 1
+                            joiner_result = results_by_joiner[id(joiner)]
+                            joiner._report_join_result(joiner_result)
+                            if joiner_result.success:
+                                successful += 1
+
                         summary = (
                             f"{successful}/{total} accounts fully joined "
                             f"game {game.game_id}."
                         )
                         self.logger.info(summary)
-                        print(f"\n{summary}")
+                        if self.dashboard is not None:
+                            self.dashboard.set_phase("Done", footer=summary)
+                        else:
+                            print(f"\n{summary}")
+                    else:
+                        if self.dashboard is not None:
+                            final_phase = "Joined" if join_result.success else "Action Needed"
+                            self.dashboard.set_phase(final_phase, footer=join_result.message)
                     break
                 else:
                     elapsed = time.monotonic() - started_at
-                    status_line.update(
-                        f"Searching... waiting for a matching game "
-                        f"(attempt {attempts}, elapsed {elapsed:.0f}s)"
-                    )
+                    if self.dashboard is not None:
+                        self.dashboard.set_search_progress(attempts, elapsed)
+                    elif status_line is not None:
+                        status_line.update(
+                            f"Searching... waiting for a matching game "
+                            f"(attempt {attempts}, elapsed {elapsed:.0f}s)"
+                        )
 
-                time.sleep(self.config["search_interval"])
+                self._sleep_remaining_interval(poll_started_at)
         finally:
-            status_line.clear()
+            if status_line is not None:
+                status_line.clear()
+            if self._search_executor is not None:
+                self._search_executor.shutdown(wait=True, cancel_futures=True)
+                self._search_executor = None
 
 
 def discover_joiner_configs(main_config_path: str) -> list[str]:
@@ -1233,20 +1727,50 @@ def discover_joiner_configs(main_config_path: str) -> list[str]:
     return joiners
 
 
-def confirm_ip_checks(finders: list["ConflictNationsGameFinder"]) -> bool:
-    """Print every account's IP/country, then ask for a single confirmation."""
-    print("\n=== IP check ===")
+def confirm_ip_checks(
+    finders: list["ConflictNationsGameFinder"],
+    dashboard: "_Dashboard | None" = None,
+) -> bool:
+    """Fetch every account's IP/country concurrently, display in order, then confirm once."""
+    ui_active = dashboard is not None and dashboard.enabled
+    if ui_active:
+        dashboard.set_phase("IP Check", footer="Checking public IP/country...")
+    else:
+        print("\n=== IP check ===")
+
     all_ok = True
     needs_confirm = False
+
+    to_check = [f for f in finders if f.config.get("ip_check", True)]
+    for finder in to_check:
+        finder._set_account_status("Checking IP")
+
+    fetched: dict[int, Optional[Tuple[str, str]]] = {}
+    if len(to_check) == 1:
+        fetched[id(to_check[0])] = to_check[0]._fetch_ip_info()
+    elif to_check:
+        with ThreadPoolExecutor(max_workers=len(to_check)) as executor:
+            future_map = {
+                executor.submit(finder._fetch_ip_info): finder
+                for finder in to_check
+            }
+            for future in as_completed(future_map):
+                finder = future_map[future]
+                fetched[id(finder)] = future.result()
+
     for finder in finders:
-        info_ok = finder.print_ip_info()
+        if not finder.config.get("ip_check", True):
+            finder._set_account_status("Ready", ip="disabled", geo="-")
+            if not ui_active:
+                print(f"[{finder.label}] IP check disabled.")
+            info_ok = True
+        else:
+            info_ok = finder._print_ip_result(fetched[id(finder)])
+            if finder.config.get("ip_check_confirm", True):
+                needs_confirm = True
         all_ok = all_ok and info_ok
-        if (
-            finder.config.get("ip_check", True)
-            and finder.config.get("ip_check_confirm", True)
-        ):
-            needs_confirm = True
-    print()
+    if not ui_active:
+        print()
 
     if not needs_confirm:
         return True
@@ -1262,6 +1786,8 @@ def confirm_ip_checks(finders: list["ConflictNationsGameFinder"]) -> bool:
         if all_ok
         else "Continue anyway? [y/N]: "
     )
+    if ui_active:
+        dashboard.set_phase("Confirm", footer="Waiting for confirmation...")
     try:
         answer = input(prompt).strip().casefold()
     except EOFError:
@@ -1273,7 +1799,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=(
             "Conflict of Nations Game Finder. The first config searches for games; "
-            "additional configs join the same game."
+            "additional configs join the same game concurrently."
         )
     )
     parser.add_argument(
@@ -1292,6 +1818,8 @@ def main():
         main_config_path = "config.json"
         config_paths = [main_config_path] + discover_joiner_configs(main_config_path)
 
+    dashboard = _Dashboard()
+    all_finders: list[ConflictNationsGameFinder] = []
     try:
         seen_paths = set()
         for path in config_paths:
@@ -1300,30 +1828,49 @@ def main():
                 raise ValueError(f"Duplicate config file: {path}")
             seen_paths.add(real_path)
 
-        main_finder = ConflictNationsGameFinder(config_paths[0])
+        main_finder = ConflictNationsGameFinder(config_paths[0], dashboard=dashboard)
+        all_finders.append(main_finder)
         joiner_configs = config_paths[1:]
         joiners = []
         if main_finder._auto_join_enabled():
             joiners = [
-                ConflictNationsGameFinder(path, joiner=True)
+                ConflictNationsGameFinder(path, joiner=True, dashboard=dashboard)
                 for path in joiner_configs
             ]
+            all_finders.extend(joiners)
         elif joiner_configs:
             main_finder.logger.warning(
                 "Joiner configs were provided but auto_join is disabled in the "
                 "main config; they will not join."
             )
 
-        if not confirm_ip_checks([main_finder] + joiners):
-            print("Matchmaking cancelled.")
+        criteria = main_finder.config["search_criteria"]
+        dashboard.set_search_info(
+            target_title=str(criteria["target_title"]),
+            min_open_slots=int(criteria["min_open_slots"]),
+            page_count=main_finder._get_page_count(),
+            search_interval=float(main_finder.config["search_interval"]),
+        )
+
+        if not confirm_ip_checks(all_finders, dashboard=dashboard):
+            dashboard.set_phase("Cancelled", footer="Matchmaking cancelled.")
+            if not dashboard.enabled:
+                print("Matchmaking cancelled.")
             return
 
         main_finder.run_continuous_search(joiners)
     except KeyboardInterrupt:
-        print("\n\nSearch interrupted by user. Goodbye!")
+        dashboard.set_phase("Interrupted", footer="Search interrupted by user. Goodbye!")
+        if not dashboard.enabled:
+            print("\n\nSearch interrupted by user. Goodbye!")
     except Exception as e:
-        print(f"An error occurred: {e}")
+        dashboard.set_phase("Error", footer=str(e))
+        if not dashboard.enabled:
+            print(f"An error occurred: {e}")
         logging.error(f"Unexpected error: {e}")
+    finally:
+        for finder in all_finders:
+            finder.close()
 
 
 if __name__ == "__main__":

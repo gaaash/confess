@@ -10,14 +10,63 @@ It polls the game's web API for a game with an exact title and enough open slots
 - Minimum open-slot threshold
 - Optional auto-join, game activation and country selection
 - Polling interval, timeouts and search settings in `config.json`
-- Logs to `game_finder.log`
+- Concurrent accounts and per-config proxies
+- Optimized production build (`src/main.py`) with live dashboard/logging to `game_finder.log`
 
 ## Requirements
 
-- Python 3.15+
+- Python 3.10+ (the installer sets up an isolated environment and installs dependencies; `uv sync` uses the version pinned in `pyproject.toml`)
 - A logged-in Conflict of Nations session (you'll need the auth values from it)
 
-## Quick start
+## Install on Android (Termux)
+
+Install [Termux](https://f-droid.org/packages/com.termux/) (use the F-Droid or GitHub build, not the outdated Play Store one), open it, and run this one-liner:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gaaash/confess/master/install.sh | sh
+```
+
+The installer will:
+
+1. Download the project into `~/confess`
+2. Install Python (and `nano` if no editor is available) through `pkg` when needed
+3. Create a virtual environment and install Python dependencies
+4. Create `~/confess/config.json` from `sample-config.json` if it doesn't exist
+5. Install the `confess` command into `$PREFIX/bin`
+
+Then:
+
+```bash
+confess config   # select a config file to edit (or add/remove configs)
+confess          # start the game finder using src/main.py
+```
+
+`confess config` opens an interactive menu where you can:
+
+- Pick a numbered `config*.json` file to edit in your editor
+- Press `a` to add a new config from `sample-config.json`
+- Press `d` to remove a config file (with confirmation)
+- Press `q` to quit
+
+Config files live in `~/confess/` (`config.json` is the main config; extra `config*.json` files are auto-discovered as joiners). Fill in your auth values in `config.json` before starting.
+
+To update an existing installation (your `config*.json` files are preserved):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/gaaash/confess/master/install.sh | sh
+```
+
+### Desktop install (Linux/macOS)
+
+From a clone of the repository, run:
+
+```bash
+sh install.sh
+```
+
+This also installs the `confess` command (into `~/.local/bin`); make sure that directory is on your `PATH`.
+
+## Quick start (from source)
 
 ```bash
 git clone https://github.com/gaaash/confess.git
@@ -65,11 +114,13 @@ Create a `config.json` in the project root (it's gitignored) with your search cr
 
 The auth values come from the query string of the game client page in your browser (`uid`, `uberAuthTstamp`, `uberAuthHash`, `auth`, `authTstamp`). They expire, so refresh them if you start getting authentication errors.
 
-Then run:
+Then run the optimized production build:
 
 ```bash
 uv run python src/main.py
 ```
+
+(Or install the launcher with `sh install.sh` and run `confess`.)
 
 With `auto_join` enabled the tool joins the game, activates it and selects `target_country`. Leave it `false` to only get notified of matches. `target_country` can be a single name (`"United States"`), an ordered list tried one by one (`"South Korea, United States, Germany"`), or a list ending with `*` to fall back to a random available country (`"South Korea, United States, *"`). `"*"` alone picks a random available country.
 

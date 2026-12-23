@@ -9,7 +9,9 @@
 !/uv.lock
 !/requirements.txt
 !/sample-config.json
+!/install.sh
 
-# Source: only src/main.py (src/config.json and everything else in src stay ignored)
+# Source: only src/main.py and src/config_cli.py (src/config.json and everything else in src stay ignored)
 !/src/
 !/src/main.py
+!/src/config_cli.py
