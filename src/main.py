@@ -1795,7 +1795,320 @@ def confirm_ip_checks(
     return answer in ("y", "yes")
 
 
+class _TestDashboard:
+    """Single-page live terminal dashboard for `confess test`."""
+
+    _RESET = "\033[0m"
+    _BOLD = "\033[1m"
+    _DIM = "\033[2m"
+    _CYAN = "\033[36m"
+    _GREEN = "\033[32m"
+    _YELLOW = "\033[33m"
+    _RED = "\033[31m"
+
+    def __init__(self, config_path: str):
+        self.stream = sys.stdout
+        term = os.environ.get("TERM", "")
+        self.enabled = self.stream.isatty() and term.lower() != "dumb"
+        self._screen_initialized = False
+        self.config_path = config_path
+        self.phase = "Testing"
+        self.footer = "Running read-only connectivity and API checks..."
+        self.proxy_label = "none"
+        self.rows: list[dict[str, str]] = []
+
+    def _color(self, text: str, *codes: str) -> str:
+        if not self.enabled or not codes:
+            return text
+        return "".join(codes) + text + self._RESET
+
+    @staticmethod
+    def _clip(text: str, width: int) -> str:
+        if width <= 0:
+            return ""
+        if len(text) <= width:
+            return text
+        if width <= 1:
+            return text[:width]
+        return text[: width - 1] + "…"
+
+    def _status_color(self, status: str) -> tuple[str, ...]:
+        s = status.upper()
+        if s in ("PASS", "PASSED", "OK"):
+            return (self._GREEN,)
+        if s in ("FAIL", "FAILED", "ERROR"):
+            return (self._RED,)
+        if s in ("SKIP", "RUN", "TESTING"):
+            return (self._YELLOW,)
+        return ()
+
+    def add_row(self, name: str, method: str) -> int:
+        self.rows.append({
+            "name": name,
+            "method": method,
+            "status": "WAIT",
+            "time": "-",
+            "detail": "",
+        })
+        return len(self.rows) - 1
+
+    def update_row(self, idx: int, status: str, elapsed_ms: float | None = None, detail: str = "") -> None:
+        row = self.rows[idx]
+        row["status"] = status
+        row["time"] = f"{elapsed_ms:.0f}ms" if elapsed_ms is not None else "-"
+        row["detail"] = detail
+        if not self.enabled:
+            print(
+                f"[{status:<4}] {row['method']:<4} {row['name']:<30} "
+                f"{row['time']:>7}  {detail}"
+            )
+        else:
+            self.render()
+
+    def set_phase(self, phase: str, footer: str = "") -> None:
+        self.phase = phase
+        self.footer = footer
+        if self.enabled:
+            self.render()
+
+    def render(self) -> None:
+        if not self.enabled:
+            return
+
+        size = shutil.get_terminal_size((100, 24))
+        width = max(50, size.columns)
+        rule_width = min(width, 100)
+        rule = self._color("─" * rule_width, self._DIM)
+
+        lines: list[str] = []
+        title = "Conflict of Nations Self-Test"
+        phase_text = f"Status: {self.phase}"
+        gap = max(2, rule_width - len(title) - len(phase_text))
+        lines.append(
+            self._color(title, self._BOLD, self._CYAN)
+            + (" " * gap)
+            + self._color(phase_text, *self._status_color(self.phase))
+        )
+        lines.append(rule)
+        lines.append(self._clip(f"Config: {self.config_path}  |  Proxy: {self.proxy_label}", width))
+        lines.append("")
+        lines.append(self._color("Checks", self._BOLD))
+        lines.append(
+            self._color(
+                self._clip(
+                    f"  {'Endpoint / Action':<30} {'Verb':<5} {'State':<6} {'Time':>7}  Detail",
+                    width,
+                ),
+                self._DIM,
+            )
+        )
+        for row in self.rows:
+            prefix = (
+                f"  {self._clip(row['name'], 30):<30} "
+                f"{row['method']:<5} "
+            )
+            state_str = f"{row['status']:<6}"
+            time_str = f" {row['time']:>7}  "
+            avail = max(6, width - len(prefix) - len(state_str) - len(time_str))
+            detail = self._clip(row["detail"], avail)
+            lines.append(
+                prefix
+                + self._color(state_str, *self._status_color(row["status"]))
+                + self._color(time_str, self._DIM)
+                + detail
+            )
+
+        if self.footer:
+            lines.append("")
+            lines.append(self._color(self._clip(self.footer, width), self._DIM))
+
+        prefix_ctrl = "\033[H" if self._screen_initialized else "\033[2J\033[H"
+        self._screen_initialized = True
+        frame = prefix_ctrl + "\n".join(line + "\033[K" for line in lines) + "\n\033[J"
+        self.stream.write(frame)
+        self.stream.flush()
+
+
+def run_self_test(config_path: str = "config.json") -> int:
+    """Run read-only connectivity and API checks using the main config."""
+    ui = _TestDashboard(os.path.abspath(config_path))
+    idx_cfg = ui.add_row("Config & credentials", "LOAD")
+    idx_ip_json = ui.add_row("ifconfig.co/json", "GET")
+    idx_ip_country = ui.add_row("ifconfig.co/country", "GET")
+    idx_ip_ip = ui.add_row("ifconfig.co/ip", "GET")
+    idx_base = ui.add_row("conflictnations.com base_url", "GET")
+    idx_games = ui.add_row("Web API: getGames (page 1)", "POST")
+    idx_gs = ui.add_row("Web API: getGameServer", "POST")
+    idx_state = ui.add_row("Game server: UpdateGameState", "POST")
+    idx_join = ui.add_row("Web API: joinGame", "POST")
+    idx_act = ui.add_row("Game server: ActivateGame", "POST")
+
+    ui.render()
+    passed = 0
+    failed = 0
+    skipped = 0
+
+    def mark_pass(idx: int, ms: float | None, detail: str) -> None:
+        nonlocal passed
+        passed += 1
+        ui.update_row(idx, "PASS", ms, detail)
+
+    def mark_fail(idx: int, ms: float | None, detail: str) -> None:
+        nonlocal failed
+        failed += 1
+        ui.update_row(idx, "FAIL", ms, detail)
+
+    def mark_skip(idx: int, detail: str) -> None:
+        nonlocal skipped
+        skipped += 1
+        ui.update_row(idx, "SKIP", None, detail)
+
+    # 1. Load config & validate credentials without printing secrets.
+    if ui.enabled and not logging.getLogger().handlers:
+        root = logging.getLogger()
+        root.setLevel(logging.INFO)
+        fh = logging.FileHandler("game_finder.log")
+        fh.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+        root.addHandler(fh)
+
+    t0 = time.monotonic()
+    finder: ConflictNationsGameFinder | None = None
+    try:
+        finder = ConflictNationsGameFinder(config_path)
+        ms = (time.monotonic() - t0) * 1000
+        criteria = finder.config["search_criteria"]
+        proxy_val = finder.session.proxies.get("https") or finder.session.proxies.get("http")
+        ui.proxy_label = proxy_val if proxy_val else "none"
+        mark_pass(idx_cfg, ms, f"userID={criteria.get('authUserID')} auto_join={finder._auto_join_enabled()}")
+    except Exception as exc:
+        ms = (time.monotonic() - t0) * 1000
+        mark_fail(idx_cfg, ms, str(exc))
+        for i in (idx_ip_json, idx_ip_country, idx_ip_ip, idx_base, idx_games, idx_gs, idx_state):
+            mark_skip(i, "config invalid")
+        mark_skip(idx_join, "mutating action")
+        mark_skip(idx_act, "mutating action")
+        ui.set_phase("Failed", footer=f"{passed} passed, {failed} failed, {skipped} skipped")
+        return 1
+
+    timeout = min(float(finder.config.get("request_timeout", 15)), 15.0)
+    http = finder.session
+
+    def probe_get(idx: int, url: str, expect_json: bool = False) -> None:
+        ui.update_row(idx, "RUN", None, "checking...")
+        start = time.monotonic()
+        try:
+            resp = http.get(url, timeout=timeout)
+            elapsed = (time.monotonic() - start) * 1000
+            if resp.status_code != 200:
+                mark_fail(idx, elapsed, f"HTTP {resp.status_code}")
+                return
+            if expect_json:
+                data = resp.json()
+                ip = data.get("ip") or "?"
+                country = data.get("country") or data.get("country_iso") or "?"
+                mark_pass(idx, elapsed, f"HTTP 200 ({ip}, {country})")
+            else:
+                text = resp.text.strip().replace("\n", " ")[:40]
+                if "conflictnations.com" in url:
+                    mark_pass(idx, elapsed, "HTTP 200 reachable")
+                else:
+                    mark_pass(idx, elapsed, f"HTTP 200 ({text})")
+        except Exception as exc:
+            elapsed = (time.monotonic() - start) * 1000
+            mark_fail(idx, elapsed, f"{type(exc).__name__}: {exc}")
+
+    try:
+        probe_get(idx_ip_json, "https://ifconfig.co/json", expect_json=True)
+        probe_get(idx_ip_country, "https://ifconfig.co/country")
+        probe_get(idx_ip_ip, "https://ifconfig.co/ip")
+        probe_get(idx_base, finder.config.get("base_url", "https://www.conflictnations.com/index.php"))
+
+        # Signed Web API: getGames (page 1)
+        ui.update_row(idx_games, "RUN", None, "calling...")
+        start = time.monotonic()
+        games_resp = finder._make_api_request(1)
+        elapsed = (time.monotonic() - start) * 1000
+        sample_gid: str | None = None
+        if not isinstance(games_resp, dict):
+            mark_fail(idx_games, elapsed, "no response / request failed")
+        else:
+            code = games_resp.get("resultCode")
+            if code != 0:
+                msg = games_resp.get("resultMessage") or "unknown error"
+                mark_fail(idx_games, elapsed, f"code {code}: {msg}")
+            else:
+                result = games_resp.get("result")
+                games = result.get("games", []) if isinstance(result, dict) else []
+                if games:
+                    props = games[0].get("properties", {})
+                    sample_gid = str(props.get("gameID", "") or "") or None
+                    title = str(props.get("title", ""))
+                    mark_pass(idx_games, elapsed, f"{len(games)} games (sample #{sample_gid}: {title})")
+                else:
+                    mark_pass(idx_games, elapsed, "code 0 (0 games returned)")
+
+        # Signed Web API: getGameServer
+        host: str | None = None
+        if not sample_gid:
+            mark_skip(idx_gs, "no sample gameID from getGames")
+        else:
+            ui.update_row(idx_gs, "RUN", None, f"game #{sample_gid}...")
+            start = time.monotonic()
+            gs_resp = finder._make_api_call("getGameServer", {"gameID": sample_gid})
+            elapsed = (time.monotonic() - start) * 1000
+            if not isinstance(gs_resp, dict):
+                mark_fail(idx_gs, elapsed, "no response / request failed")
+            elif gs_resp.get("resultCode") != 0:
+                mark_fail(
+                    idx_gs,
+                    elapsed,
+                    f"code {gs_resp.get('resultCode')}: {gs_resp.get('resultMessage', 'unknown')}",
+                )
+            else:
+                result = gs_resp.get("result")
+                if isinstance(result, str) and result:
+                    host = result
+                elif isinstance(result, dict):
+                    h = result.get("host") or result.get("result") or result.get("server")
+                    host = str(h) if h else None
+                if host:
+                    mark_pass(idx_gs, elapsed, f"host={host}")
+                else:
+                    mark_fail(idx_gs, elapsed, f"unexpected result: {result!r}")
+
+        # Game server: UltUpdateGameStateAction
+        if not host or not sample_gid:
+            mark_skip(idx_state, "no resolved game server")
+        elif not finder.config["search_criteria"].get("gameAuth") or not finder.config["search_criteria"].get("gameAuthTimestamp"):
+            mark_skip(idx_state, "gameAuth / gameAuthTimestamp not configured")
+        else:
+            ui.update_row(idx_state, "RUN", None, f"{host}...")
+            start = time.monotonic()
+            state, final_host = finder._request_initial_state(host, sample_gid)
+            elapsed = (time.monotonic() - start) * 1000
+            if isinstance(state, dict) and isinstance(state.get("states"), dict):
+                states = state["states"]
+                mark_pass(idx_state, elapsed, f"{final_host} ({len(states)} states)")
+            else:
+                mark_fail(idx_state, elapsed, f"failed on {final_host} (check gameAuth/log)")
+
+        mark_skip(idx_join, "skipped (mutating action)")
+        mark_skip(idx_act, "skipped (mutating action)")
+    finally:
+        finder.close()
+
+    summary = f"{passed} passed, {failed} failed, {skipped} skipped"
+    ui.set_phase("Passed" if failed == 0 else "Failed", footer=summary)
+    if not ui.enabled:
+        print(f"\nSummary: {summary}")
+    return 0 if failed == 0 else 1
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "test":
+        config_path = sys.argv[2] if len(sys.argv) > 2 else "config.json"
+        raise SystemExit(run_self_test(config_path))
+
     parser = argparse.ArgumentParser(
         description=(
             "Conflict of Nations Game Finder. The first config searches for games; "

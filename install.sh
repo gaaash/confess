@@ -2,6 +2,7 @@
 # Install confess so it can be run with:
 #   confess          - start the game finder
 #   confess config   - select and edit config files
+#   confess test     - check domains, APIs, and main config
 #
 # Works in Termux (Android) and on regular Linux/macOS.
 # Can be run from the repo (sh install.sh) or piped directly:
@@ -259,6 +260,7 @@ Installation complete.
 
   confess          start the game finder
   confess config   select and edit a config file
+  confess test     check domains, APIs, and main config
 
 Your main config is:
   $APP_DIR/config.json
