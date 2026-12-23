@@ -15,7 +15,7 @@ It polls the game's web API for a game with an exact title and enough open slots
 
 ## Requirements
 
-- Python 3.10+ (the installer sets up an isolated environment and installs dependencies; `uv sync` uses the version pinned in `pyproject.toml`)
+- Python 3.12+ (the installer sets up an isolated environment and installs dependencies; `uv sync` uses the version pinned in `pyproject.toml`)
 - A logged-in Conflict of Nations session (you'll need the auth values from it)
 
 ## Install on Android (Termux)
